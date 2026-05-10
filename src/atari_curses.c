@@ -24,6 +24,11 @@
 
 #include "config.h"
 #include <string.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <errno.h>
 #ifdef USE_NCURSES
 #include <ncurses.h>
 #else
@@ -55,12 +60,214 @@ static int curses_mode = CURSES_LEFT;
 
 static int curses_screen[24][40];
 
+/* ===================================================================
+ * keypipe support — read keystrokes / console buttons from a FIFO.
+ *
+ * When -keypipe <path> is given on the CLI, atari_curses.c bypasses
+ * the curses terminal-takeover entirely (no initscr/endwin, no display
+ * refresh) so the controlling subprocess can speak to the built-in
+ * monitor over stdin/stdout without curses fighting for the TTY. Keys
+ * and console buttons arrive as text lines on the FIFO instead.
+ *
+ * Protocol (one command per line):
+ *   KEY <ch>          single ASCII char (case-sensitive: A vs a)
+ *   KEY <NAME>        special: SPACE RETURN ENTER ESC BACKSPACE TAB
+ *                              UP DOWN LEFT RIGHT
+ *   BUTTON START      hold START (until BUTTON RELEASE)
+ *   BUTTON SELECT     hold SELECT
+ *   BUTTON OPTION     hold OPTION
+ *   BUTTON RESET      one-shot warm-reset
+ *   BUTTON RELEASE    release all console buttons
+ * =================================================================== */
+static int keypipe_active = 0;
+static int keypipe_fd = -1;
+static char keypipe_buf[1024];
+static int keypipe_buf_len = 0;
+static int keypipe_consol = INPUT_CONSOL_NONE;
+#define KEYPIPE_QUEUE_MAX 64
+static int keypipe_queue[KEYPIPE_QUEUE_MAX];
+static int keypipe_qhead = 0;
+static int keypipe_qcount = 0;
+
+static void keypipe_enqueue(int akey)
+{
+	if (keypipe_qcount < KEYPIPE_QUEUE_MAX) {
+		keypipe_queue[(keypipe_qhead + keypipe_qcount) % KEYPIPE_QUEUE_MAX] = akey;
+		keypipe_qcount++;
+	}
+}
+
+static int keypipe_dequeue(void)
+{
+	int k;
+	if (keypipe_qcount == 0) return AKEY_NONE;
+	k = keypipe_queue[keypipe_qhead];
+	keypipe_qhead = (keypipe_qhead + 1) % KEYPIPE_QUEUE_MAX;
+	keypipe_qcount--;
+	return k;
+}
+
+/* Map an ASCII letter/digit/punct to its AKEY_* code. Mirrors the
+   getch() switch below; kept separate so we can dispatch from a
+   one-character "KEY x" without hitting curses. */
+static int keypipe_ascii_to_akey(int c)
+{
+	switch (c) {
+		case 'a': return AKEY_a; case 'b': return AKEY_b; case 'c': return AKEY_c;
+		case 'd': return AKEY_d; case 'e': return AKEY_e; case 'f': return AKEY_f;
+		case 'g': return AKEY_g; case 'h': return AKEY_h; case 'i': return AKEY_i;
+		case 'j': return AKEY_j; case 'k': return AKEY_k; case 'l': return AKEY_l;
+		case 'm': return AKEY_m; case 'n': return AKEY_n; case 'o': return AKEY_o;
+		case 'p': return AKEY_p; case 'q': return AKEY_q; case 'r': return AKEY_r;
+		case 's': return AKEY_s; case 't': return AKEY_t; case 'u': return AKEY_u;
+		case 'v': return AKEY_v; case 'w': return AKEY_w; case 'x': return AKEY_x;
+		case 'y': return AKEY_y; case 'z': return AKEY_z;
+		case 'A': return AKEY_A; case 'B': return AKEY_B; case 'C': return AKEY_C;
+		case 'D': return AKEY_D; case 'E': return AKEY_E; case 'F': return AKEY_F;
+		case 'G': return AKEY_G; case 'H': return AKEY_H; case 'I': return AKEY_I;
+		case 'J': return AKEY_J; case 'K': return AKEY_K; case 'L': return AKEY_L;
+		case 'M': return AKEY_M; case 'N': return AKEY_N; case 'O': return AKEY_O;
+		case 'P': return AKEY_P; case 'Q': return AKEY_Q; case 'R': return AKEY_R;
+		case 'S': return AKEY_S; case 'T': return AKEY_T; case 'U': return AKEY_U;
+		case 'V': return AKEY_V; case 'W': return AKEY_W; case 'X': return AKEY_X;
+		case 'Y': return AKEY_Y; case 'Z': return AKEY_Z;
+		case '0': return AKEY_0; case '1': return AKEY_1; case '2': return AKEY_2;
+		case '3': return AKEY_3; case '4': return AKEY_4; case '5': return AKEY_5;
+		case '6': return AKEY_6; case '7': return AKEY_7; case '8': return AKEY_8;
+		case '9': return AKEY_9;
+		case ' ':  return AKEY_SPACE;
+		case '!':  return AKEY_EXCLAMATION;
+		case '"':  return AKEY_DBLQUOTE;
+		case '#':  return AKEY_HASH;
+		case '$':  return AKEY_DOLLAR;
+		case '%':  return AKEY_PERCENT;
+		case '&':  return AKEY_AMPERSAND;
+		case '\'': return AKEY_QUOTE;
+		case '(':  return AKEY_PARENLEFT;
+		case ')':  return AKEY_PARENRIGHT;
+		case '*':  return AKEY_ASTERISK;
+		case '+':  return AKEY_PLUS;
+		case ',':  return AKEY_COMMA;
+		case '-':  return AKEY_MINUS;
+		case '.':  return AKEY_FULLSTOP;
+		case '/':  return AKEY_SLASH;
+		case ':':  return AKEY_COLON;
+		case ';':  return AKEY_SEMICOLON;
+		case '<':  return AKEY_LESS;
+		case '=':  return AKEY_EQUAL;
+		case '>':  return AKEY_GREATER;
+		case '?':  return AKEY_QUESTION;
+		case '@':  return AKEY_AT;
+		case '[':  return AKEY_BRACKETLEFT;
+		case '\\': return AKEY_BACKSLASH;
+		case ']':  return AKEY_BRACKETRIGHT;
+		case '^':  return AKEY_CIRCUMFLEX;
+		case '_':  return AKEY_UNDERSCORE;
+		case '`':  return AKEY_CAPSTOGGLE;
+		case '|':  return AKEY_BAR;
+		default:   return AKEY_NONE;
+	}
+}
+
+static int keypipe_named_to_akey(const char *name)
+{
+	if (strcmp(name, "SPACE") == 0)     return AKEY_SPACE;
+	if (strcmp(name, "RETURN") == 0)    return AKEY_RETURN;
+	if (strcmp(name, "ENTER") == 0)     return AKEY_RETURN;
+	if (strcmp(name, "ESC") == 0)       return AKEY_ESCAPE;
+	if (strcmp(name, "ESCAPE") == 0)    return AKEY_ESCAPE;
+	if (strcmp(name, "BACKSPACE") == 0) return AKEY_BACKSPACE;
+	if (strcmp(name, "TAB") == 0)       return AKEY_TAB;
+	if (strcmp(name, "UP") == 0)        return AKEY_UP;
+	if (strcmp(name, "DOWN") == 0)      return AKEY_DOWN;
+	if (strcmp(name, "LEFT") == 0)      return AKEY_LEFT;
+	if (strcmp(name, "RIGHT") == 0)     return AKEY_RIGHT;
+	if (strcmp(name, "BREAK") == 0)     return AKEY_BREAK;
+	if (strcmp(name, "HELP") == 0)      return AKEY_HELP;
+	if (strcmp(name, "CLEAR") == 0)     return AKEY_CLEAR;
+	return AKEY_NONE;
+}
+
+static void keypipe_process_line(char *line)
+{
+	int n;
+	int k;
+	/* Strip CR/LF/whitespace */
+	n = (int)strlen(line);
+	while (n > 0 && (line[n-1] == ' ' || line[n-1] == '\t' || line[n-1] == '\r')) {
+		line[--n] = 0;
+	}
+	if (n == 0) return;
+	if (strncmp(line, "KEY ", 4) == 0) {
+		const char *arg = line + 4;
+		while (*arg == ' ' || *arg == '\t') arg++;
+		if (arg[0] != 0 && arg[1] == 0) {
+			k = keypipe_ascii_to_akey((unsigned char)arg[0]);
+		} else {
+			k = keypipe_named_to_akey(arg);
+		}
+		if (k != AKEY_NONE) keypipe_enqueue(k);
+	} else if (strcmp(line, "BUTTON START") == 0) {
+		keypipe_consol &= ~INPUT_CONSOL_START;
+	} else if (strcmp(line, "BUTTON SELECT") == 0) {
+		keypipe_consol &= ~INPUT_CONSOL_SELECT;
+	} else if (strcmp(line, "BUTTON OPTION") == 0) {
+		keypipe_consol &= ~INPUT_CONSOL_OPTION;
+	} else if (strcmp(line, "BUTTON RESET") == 0) {
+		keypipe_enqueue(AKEY_WARMSTART);
+	} else if (strcmp(line, "BUTTON COLDSTART") == 0) {
+		keypipe_enqueue(AKEY_COLDSTART);
+	} else if (strcmp(line, "BUTTON RELEASE") == 0) {
+		keypipe_consol = INPUT_CONSOL_NONE;
+	}
+	/* Unknown lines silently ignored. */
+}
+
+static void keypipe_poll(void)
+{
+	int start;
+	int i;
+	if (keypipe_fd < 0) return;
+	while (keypipe_buf_len < (int)sizeof(keypipe_buf) - 1) {
+		ssize_t n = read(keypipe_fd, keypipe_buf + keypipe_buf_len,
+		                 sizeof(keypipe_buf) - 1 - keypipe_buf_len);
+		if (n > 0) {
+			keypipe_buf_len += (int)n;
+		} else if (n == 0) {
+			/* Writer closed; reopen non-blocking to keep listening. */
+			break;
+		} else {
+			/* EAGAIN/EWOULDBLOCK — no data right now. */
+			break;
+		}
+	}
+	keypipe_buf[keypipe_buf_len] = 0;
+	start = 0;
+	for (i = 0; i < keypipe_buf_len; i++) {
+		if (keypipe_buf[i] == '\n') {
+			keypipe_buf[i] = 0;
+			keypipe_process_line(keypipe_buf + start);
+			start = i + 1;
+		}
+	}
+	if (start > 0) {
+		memmove(keypipe_buf, keypipe_buf + start, keypipe_buf_len - start);
+		keypipe_buf_len -= start;
+	} else if (keypipe_buf_len >= (int)sizeof(keypipe_buf) - 1) {
+		/* No newline seen and buffer full — drop, avoid wedging. */
+		keypipe_buf_len = 0;
+	}
+}
+/* ============== end keypipe support =============================== */
+
 int PLATFORM_Initialise(int *argc, char *argv[])
 {
 	int i;
 	int j;
+	const char *keypipe_path = NULL;
 
 	for (i = j = 1; i < *argc; i++) {
+		int help_only = (strcmp(argv[i], "-help") == 0);
 		if (strcmp(argv[i], "-left") == 0)
 			curses_mode = CURSES_LEFT;
 		else if (strcmp(argv[i], "-central") == 0)
@@ -71,13 +278,21 @@ int PLATFORM_Initialise(int *argc, char *argv[])
 			curses_mode = CURSES_WIDE_1;
 		else if (strcmp(argv[i], "-wide2") == 0)
 			curses_mode = CURSES_WIDE_2;
+		else if (strcmp(argv[i], "-keypipe") == 0) {
+			if (i + 1 >= *argc) {
+				Log_print("Missing argument for -keypipe");
+				return FALSE;
+			}
+			keypipe_path = argv[++i];
+		}
 		else {
-			if (strcmp(argv[i], "-help") == 0) {
+			if (help_only) {
 				Log_print("\t-central         Center emulated screen\n"
 				       "\t-left            Align left\n"
 				       "\t-right           Align right (on 80 columns)\n"
 				       "\t-wide1           Use 80 columns\n"
-				       "\t-wide2           Use 80 columns, display twice"
+				       "\t-wide2           Use 80 columns, display twice\n"
+				       "\t-keypipe <path>  Read key/button cmds from FIFO; suppress curses display"
 				      );
 			}
 			argv[j++] = argv[i];
@@ -86,12 +301,24 @@ int PLATFORM_Initialise(int *argc, char *argv[])
 
 	*argc = j;
 
-	initscr();
-	noecho();
-	cbreak();					/* Don't wait for carriage return */
-	keypad(stdscr, TRUE);
-	curs_set(0);				/* Disable Cursor */
-	nodelay(stdscr, 1);			/* Don't block for keypress */
+	if (keypipe_path != NULL) {
+		keypipe_fd = open(keypipe_path, O_RDONLY | O_NONBLOCK);
+		if (keypipe_fd < 0) {
+			fprintf(stderr, "atari800: -keypipe: cannot open '%s': %s\n",
+			        keypipe_path, strerror(errno));
+			return FALSE;
+		}
+		keypipe_active = 1;
+	}
+
+	if (!keypipe_active) {
+		initscr();
+		noecho();
+		cbreak();					/* Don't wait for carriage return */
+		keypad(stdscr, TRUE);
+		curs_set(0);				/* Disable Cursor */
+		nodelay(stdscr, 1);			/* Don't block for keypress */
+	}
 
 #ifdef SOUND
 	if (!Sound_Initialise(argc, argv))
@@ -103,12 +330,14 @@ int PLATFORM_Initialise(int *argc, char *argv[])
 
 int PLATFORM_Exit(int run_monitor)
 {
-	curs_set(1);
-	endwin();
+	if (!keypipe_active) {
+		curs_set(1);
+		endwin();
+	}
 	Log_flushlog();
 
 	if (run_monitor && MONITOR_Run()) {
-		curs_set(0);
+		if (!keypipe_active) curs_set(0);
 		return TRUE;
 	}
 	return FALSE;
@@ -252,6 +481,7 @@ void PLATFORM_DisplayScreen(void)
 {
 	int x;
 	int y;
+	if (keypipe_active) return;
 	for (y = 0; y < 24; y++) {
 		for (x = 0; x < 40; x++) {
 			int ch = curses_screen[y][x];
@@ -283,7 +513,14 @@ void PLATFORM_DisplayScreen(void)
 
 int PLATFORM_Keyboard(void)
 {
-	int keycode = getch();
+	int keycode;
+	if (keypipe_active) {
+		keypipe_poll();
+		INPUT_key_consol = keypipe_consol;
+		BINLOAD_pause_loading = FALSE;
+		return keypipe_dequeue();
+	}
+	keycode = getch();
 
 #if 0
 	/* for debugging */
@@ -854,9 +1091,31 @@ int PLATFORM_TRIG(int num)
 
 int main(int argc, char **argv)
 {
+	int i;
+	/* If -keypipe is present, line-buffer stdout/stderr immediately so the
+	   monitor prompt + module init logs reach the controlling subprocess
+	   without sitting in stdio block buffers. setvbuf must run before any
+	   I/O on the stream, so we can't defer this to PLATFORM_Initialise. */
+	for (i = 1; i < argc; i++) {
+		if (strcmp(argv[i], "-keypipe") == 0) {
+			setvbuf(stdout, NULL, _IONBF, 0);
+			setvbuf(stderr, NULL, _IONBF, 0);
+			break;
+		}
+	}
+
 	/* initialise Atari800 core */
 	if (!Atari800_Initialise(&argc, argv))
 		return 3;
+
+	/* If -monitor was passed, drop into the monitor before the first
+	   frame. The SDL build does this in sdl/main.c; the curses build
+	   was missing it (start_in_monitor was set but never honoured),
+	   which left the prompt invisible to subprocess drivers. */
+	if (Atari800_start_in_monitor) {
+		if (!Atari800_Exit(TRUE))
+			exit(0);
+	}
 
 	/* main loop */
 	for (;;) {
